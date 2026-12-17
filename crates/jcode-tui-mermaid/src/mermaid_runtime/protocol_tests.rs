@@ -78,6 +78,10 @@ fn infer_protocol_detects_kitty_family() {
         infer_protocol_from_env(None, Some("HandTerm"), None, None),
         Some(ProtocolType::Kitty)
     );
+    assert_eq!(
+        infer_protocol_from_env(None, Some("rex"), None, None),
+        Some(ProtocolType::Kitty)
+    );
     // KITTY_WINDOW_ID present is sufficient.
     assert_eq!(
         infer_protocol_from_env(Some("xterm-256color"), None, None, Some("3")),

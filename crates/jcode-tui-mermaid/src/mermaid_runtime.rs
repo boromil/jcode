@@ -272,6 +272,7 @@ pub(super) fn infer_protocol_from_env(
         || term_program.contains("kitty")
         || term_program.contains("ghostty")
         || term_program.contains("handterm")
+        || term_program == "rex"
     {
         return Some(ProtocolType::Kitty);
     }

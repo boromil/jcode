@@ -107,6 +107,7 @@ fn detect_raw_color_capability() -> ColorCapability {
             || tp == "warp"
             || tp == "alacritty"
             || tp == "hyper"
+            || tp == "rex"
         {
             return ColorCapability::TrueColor;
         }
@@ -572,6 +573,18 @@ mod tests {
             ColorCapability::TrueColor => ratatui::style::Color::Rgb(r, g, b),
             ColorCapability::Color256 => ratatui::style::Color::Indexed(rgb_to_xterm256(r, g, b)),
         }
+    }
+
+    #[test]
+    fn test_rex_terminal_is_truecolor_without_colorterm_hint() {
+        temp_env_scope(
+            &[
+                ("COLORTERM", None),
+                ("TERM_PROGRAM", Some("rex")),
+                ("TERM", Some("xterm-256color")),
+            ],
+            || assert_eq!(detect_raw_color_capability(), ColorCapability::TrueColor),
+        );
     }
 
     #[cfg(target_os = "macos")]

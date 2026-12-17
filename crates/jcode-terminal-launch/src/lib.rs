@@ -121,6 +121,11 @@ pub const CLIENT_TERMINAL_ENV_VARS: &[&str] = &[
     "TMUX",
     "TMUX_PANE",
     "STY",
+    // Rex terminal and multiplexer (https://www.superlogical.com/rex/docs)
+    "REX_BLOCK",
+    "REX_SERVER",
+    "REX_BIN_DIR",
+    "REX_CLIENT",
     // herdr terminal multiplexer (https://herdr.dev), see issue #405
     "HERDR_ENV",
     "HERDR_SOCKET_PATH",

@@ -157,6 +157,7 @@ fn is_kitty_terminal_name(value: &str) -> bool {
         || value.contains("ghostty")
         || value.contains("handterm")
         || value == "jcode-desktop"
+        || value == "rex"
 }
 
 /// Display parameters for terminal images
@@ -544,6 +545,12 @@ mod tests {
     fn handterm_uses_kitty_graphics_protocol() {
         assert!(is_kitty_terminal_name("handterm"));
         assert!(is_kitty_terminal_name("HandTerm"));
+    }
+
+    #[test]
+    fn rex_uses_kitty_graphics_protocol() {
+        assert!(is_kitty_terminal_name("rex"));
+        assert!(is_kitty_terminal_name("Rex"));
     }
 
     #[test]

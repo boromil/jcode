@@ -76,6 +76,7 @@ fn detect_raw_color_capability() -> ColorCapability {
             || tp == "warp"
             || tp == "alacritty"
             || tp == "hyper"
+            || tp == "rex"
         {
             return ColorCapability::TrueColor;
         }
@@ -434,6 +435,18 @@ mod fragile_glyph_tests {
                 None => jcode_env::remove_var(&k),
             }
         }
+    }
+
+    #[test]
+    fn rex_terminal_uses_truecolor_without_colorterm_hint() {
+        temp_env_scope(
+            &[
+                ("COLORTERM", None),
+                ("TERM_PROGRAM", Some("rex")),
+                ("TERM", Some("xterm-256color")),
+            ],
+            || assert_eq!(detect_raw_color_capability(), ColorCapability::TrueColor),
+        );
     }
 
     #[test]
