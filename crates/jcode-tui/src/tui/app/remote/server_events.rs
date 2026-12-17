@@ -820,6 +820,11 @@ fn handle_server_event_inner(
             if !auto_poked {
                 app.clear_visible_turn_started();
             }
+            if auto_poked {
+                app.note_program_status_working();
+            } else {
+                app.program_status_resting = crate::tui::program_status::RestingStatus::Idle;
+            }
             auto_poked
         }
         ServerEvent::ProviderGuardrail {
@@ -973,6 +978,9 @@ fn handle_server_event_inner(
                 stop_fields.push(("followup_scheduled", auto_poked.to_string()));
                 crate::logging::event_info("RECOVERY_TURN_FOLLOWUP_DECISION", stop_fields);
                 app.finish_visible_turn(elapsed, auto_poked);
+                let continuation_pending =
+                    auto_poked || !app.queued_messages.is_empty() || app.pending_queued_dispatch;
+                app.note_program_status_done(continuation_pending);
                 if !auto_poked && app.queued_messages.is_empty() {
                     app.maybe_offer_experience_feedback();
                     app.maybe_notify_turn_complete(turn_duration_secs);

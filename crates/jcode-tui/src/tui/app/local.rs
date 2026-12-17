@@ -85,6 +85,7 @@ pub(super) fn handle_tick(app: &mut App) -> bool {
     crate::tui::window_visibility::poll(app.client_focused(), app.is_processing);
     app.refresh_terminal_title_metrics();
     app.sync_herdr_agent_state();
+    app.sync_terminal_protocols();
     // Liveness breadcrumb: if the UI loop wedges, the watchdog reports this as
     // the last phase that made progress.
     crate::logging::watchdog::beat("tui.idle_tick");
@@ -204,6 +205,7 @@ pub(super) fn handle_terminal_event(
             break;
         }
     }
+    app.sync_terminal_protocols();
     Ok(needs_redraw)
 }
 
@@ -693,6 +695,16 @@ pub(super) fn finish_turn(app: &mut App) {
             app.last_stream_error.is_none() && app.streaming.response_output.has_final_response(),
         );
     app.finish_visible_turn(elapsed, followup_scheduled);
+    if let Some(error) = app.last_stream_error.clone() {
+        app.note_program_status_error(&error);
+    } else if app.program_status_turn_interrupted {
+        app.program_status_resting = crate::tui::program_status::RestingStatus::Idle;
+    } else {
+        let continuation_pending =
+            followup_scheduled || app.pending_queued_dispatch || !app.queued_messages.is_empty();
+        app.note_program_status_done(continuation_pending);
+    }
+    app.sync_terminal_protocols();
     if !followup_scheduled && !app.pending_queued_dispatch && app.queued_messages.is_empty() {
         app.maybe_offer_experience_feedback();
         app.maybe_notify_turn_complete(elapsed.map(|d| d.as_secs_f32()));

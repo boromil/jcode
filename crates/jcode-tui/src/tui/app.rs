@@ -142,6 +142,7 @@ mod subscribe_nudge;
 mod support;
 mod swarm_hint;
 mod terminal_liveness;
+mod terminal_protocols;
 mod terminal_setup_command;
 mod terminal_title;
 mod todo_completion;
@@ -598,6 +599,8 @@ pub struct RunResult {
     pub cloud_handoff: Option<CloudHandoff>,
     /// Exit code to use (for canary wrapper communication)
     pub exit_code: Option<i32>,
+    /// The controlling terminal disappeared; keep the resume record.
+    pub terminal_lost: bool,
     /// The session ID that was active (for resume hints on exit)
     pub session_id: Option<String>,
 }
@@ -989,6 +992,9 @@ pub struct App {
     display_edit_tool_message_count: usize,
     display_edit_line_counts: (usize, usize),
     terminal_title: RefCell<terminal_title::TerminalTitleState>,
+    program_status_resting: crate::tui::program_status::RestingStatus,
+    program_status_session: Option<String>,
+    program_status_turn_interrupted: bool,
     compacted_history_lazy: CompactedHistoryLazyState,
     recent_history_paging: state_ui_history_marker::RecentHistoryPagingState,
     /// When older compacted history has just been loaded, this anchors the
@@ -1021,6 +1027,7 @@ pub struct App {
     /// Keeps the machine awake while a turn is processing/streaming.
     power_inhibitor: crate::power_inhibit::PowerInhibitor,
     should_quit: bool,
+    terminal_lost: bool,
     // Message queueing
     queued_messages: Vec<String>,
     queued_images: Vec<(String, String)>,

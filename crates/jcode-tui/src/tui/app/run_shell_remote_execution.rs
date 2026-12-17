@@ -62,6 +62,7 @@ impl App {
             super::super::handterm_native_scroll::HandtermNativeScrollClient::connect_from_env();
         let mut remote_state = remote::RemoteRunState::default();
 
+        self.sync_terminal_protocols();
         // Let the git probe populate the header while the terminal answers
         // OSC 11. EventStream checks for a ready reply before the first draw
         // without waiting for it or discarding any queued keys or pastes.
@@ -286,6 +287,7 @@ impl App {
                                 "Terminal input closed and controlling terminal is gone; exiting orphaned client",
                             );
                             self.should_quit = true;
+                            self.terminal_lost = true;
                         } else {
                             tokio::time::sleep(redraw_period).await;
                         }
@@ -440,6 +442,7 @@ impl App {
             hibernate_session: self.hibernate_exit_requested.take(),
             cloud_handoff: self.cloud_handoff_requested.take(),
             exit_code: self.requested_exit_code,
+            terminal_lost: self.terminal_lost,
             session_id: if self.is_remote {
                 self.remote_session_id.clone()
             } else {

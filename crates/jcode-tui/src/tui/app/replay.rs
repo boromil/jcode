@@ -146,6 +146,7 @@ pub(super) async fn run_replay(
         hibernate_session: None,
         cloud_handoff: None,
         exit_code: None,
+        terminal_lost: false,
         session_id: if app.is_remote {
             app.remote_session_id.clone()
         } else {

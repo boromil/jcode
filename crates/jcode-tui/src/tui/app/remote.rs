@@ -116,6 +116,7 @@ pub(super) async fn handle_tick(app: &mut App, remote: &mut RemoteConnection) ->
     crate::tui::window_visibility::poll(app.client_focused(), app.is_processing);
     app.refresh_terminal_title_metrics();
     app.sync_herdr_agent_state();
+    app.sync_terminal_protocols();
     crate::tui::ui::set_frame_input_attribution(crate::tui::ui::FrameInputAttribution {
         event: Some("tick".to_string()),
         scroll_delta: None,
@@ -253,6 +254,7 @@ pub(super) async fn handle_tick(app: &mut App, remote: &mut RemoteConnection) ->
             None => event,
         };
         needs_redraw |= app.handle_server_event(event, remote);
+        app.sync_terminal_protocols();
     }
 
     if remote.has_loaded_history()
@@ -674,6 +676,7 @@ pub(super) async fn handle_terminal_event(
             break;
         }
     }
+    app.sync_terminal_protocols();
     Ok(needs_redraw)
 }
 
@@ -1041,6 +1044,7 @@ where
                     "Terminal input closed and controlling terminal is gone while disconnected; exiting orphaned client",
                 );
                 app.should_quit = true;
+                app.terminal_lost = true;
             }
         }
         _ => {}
@@ -1145,11 +1149,28 @@ pub(super) async fn handle_remote_event<B: Backend>(
         }
         RemoteRead::Event(server_event) => {
             if ssh_sessions::handle_event(app, remote, &server_event).await? {
+                app.sync_terminal_protocols();
                 return Ok((RemoteEventOutcome::Continue, true));
             }
+            let was_processing = app.is_processing();
+            let error_message = match &server_event {
+                ServerEvent::Error { message, .. } => Some(message.clone()),
+                _ => None,
+            };
             let needs_redraw = handle_server_event(app, server_event, remote);
             ssh_sessions::after_event(app, remote).await?;
             process_remote_followups(app, remote).await;
+            if let Some(message) = error_message.as_deref()
+                && was_processing
+                && !app.is_processing()
+            {
+                if app.rate_limit_reset.is_some() {
+                    app.note_program_status_working();
+                } else {
+                    app.note_program_status_error(message);
+                }
+            }
+            app.sync_terminal_protocols();
             Ok((RemoteEventOutcome::Continue, needs_redraw))
         }
     }

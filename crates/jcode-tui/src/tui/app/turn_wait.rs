@@ -71,6 +71,7 @@ impl App {
     }
 
     pub(super) fn cancel_inline_turn(&mut self) {
+        self.program_status_turn_interrupted = true;
         self.cancel_requested = false;
         self.interleave_message = None;
         self.pending_soft_interrupts.clear();
@@ -119,6 +120,7 @@ impl App {
                 }
                 _ = ticks.tick() => {
                     self.flush_pending_resize_redraw();
+                    self.sync_terminal_protocols();
                     true
                 }
                 Some(event) = async { Some(bus.as_mut()?.recv().await) } => {

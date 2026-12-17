@@ -51,6 +51,7 @@ impl App {
         let mut serving_account = self.serving_account();
         self.serving_route = None;
         self.upstream_provider = None;
+        self.program_status_turn_interrupted = false;
 
         'turn_loop: loop {
             if self.cancel_requested {

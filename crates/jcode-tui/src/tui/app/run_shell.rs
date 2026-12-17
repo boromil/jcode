@@ -574,6 +574,7 @@ impl StatusSpinnerRenderer {
         }
         app.refresh_terminal_title_metrics();
         app.sync_herdr_agent_state();
+        app.sync_program_status();
         app.poll_oauth_account_telemetry();
         app.enter_idle_hibernation(self.last_frame.as_ref());
         let invalidation = full_frame_invalidation(app.force_full_redraw, app.force_full_repaint);
@@ -761,6 +762,7 @@ impl App {
     /// Returns Some(session_id) if hot-reload was requested
     pub async fn run(mut self, mut terminal: DefaultTerminal) -> Result<RunResult> {
         super::terminal_liveness::capture_initial_tty();
+        self.sync_terminal_protocols();
         let mut event_stream = EventStream::new();
         let mut redraw_period = crate::tui::redraw_interval(&self);
         let mut redraw_interval = redraw_timer(redraw_period);
@@ -852,6 +854,7 @@ impl App {
                                 "Terminal input closed and controlling terminal is gone; exiting orphaned client",
                             );
                             self.should_quit = true;
+                            self.terminal_lost = true;
                         } else {
                             tokio::time::sleep(redraw_period).await;
                         }
@@ -896,6 +899,7 @@ impl App {
             hibernate_session: self.hibernate_exit_requested.take(),
             cloud_handoff: self.cloud_handoff_requested.take(),
             exit_code: self.requested_exit_code,
+            terminal_lost: self.terminal_lost,
             session_id: Some(self.session.id.clone()),
         })
     }
