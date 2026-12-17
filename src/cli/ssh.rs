@@ -38,6 +38,7 @@ fn client_reload_command(
     // with its SSH guard. The fresh process must create both again.
     command.env_remove("JCODE_RESUMING");
     command.env_remove("JCODE_SOCKET");
+    crate::tui::program_resume::preserve_token_for_jcode_exec(&mut command);
     // run_unix caches the client cwd in this variable even when it was not
     // explicitly authorized as a local source. Do not promote that cached
     // fallback into explicit migration authority on reload.

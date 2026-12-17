@@ -159,6 +159,8 @@ pub async fn run_tui_client(options: TuiLaunchOptions) -> Result<()> {
     } = options;
     startup_profile::mark("tui_client_enter");
     let (terminal, tui_runtime) = init_tui_runtime()?;
+    tui::program_status::init();
+    tui::program_resume::activate();
     startup_profile::mark("tui_terminal_init");
     startup_profile::mark("mermaid_picker");
     startup_profile::mark("config_load");
@@ -273,6 +275,9 @@ pub async fn run_tui_client(options: TuiLaunchOptions) -> Result<()> {
         if let Some(ref session_id) = run_result.session_id {
             print_session_resume_hint(session_id);
         }
+        if should_clear_program_resume(&run_result) {
+            tui::program_resume::clear();
+        }
         crate::tui::herdr::release();
         return Ok(());
     }
@@ -282,6 +287,9 @@ pub async fn run_tui_client(options: TuiLaunchOptions) -> Result<()> {
     // so it starts on a clean screen instead of drawing over the stale frame.
     tui_runtime.finish_for_run_result(&run_result, false);
 
+    if should_clear_program_resume(&run_result) {
+        tui::program_resume::clear();
+    }
     if let Some(code) = run_result.exit_code {
         std::process::exit(code);
     }
@@ -304,6 +312,28 @@ pub async fn run_tui_client(options: TuiLaunchOptions) -> Result<()> {
     }
 
     Ok(())
+}
+
+fn should_clear_program_resume(run_result: &tui::RunResult) -> bool {
+    !run_result.terminal_lost
+        && !has_requested_action(run_result)
+        && run_result.cloud_handoff.is_none()
+}
+
+#[cfg(test)]
+#[test]
+fn terminal_loss_keeps_program_resume_record() {
+    let lost = tui::RunResult {
+        terminal_lost: true,
+        ..Default::default()
+    };
+    assert!(!should_clear_program_resume(&lost));
+    assert!(should_clear_program_resume(&tui::RunResult::default()));
+    let exec = tui::RunResult {
+        reload_session: Some("session_test".into()),
+        ..Default::default()
+    };
+    assert!(!should_clear_program_resume(&exec));
 }
 
 async fn should_show_server_spawning(server_spawning: bool) -> bool {
@@ -754,11 +784,10 @@ pub fn list_sessions() -> Result<()> {
                 session_cwd = std::path::PathBuf::from(dir);
             }
             let (program, args) = build_resume_target_command(&exe, &resolved_target);
-            let err = crate::platform::replace_process(
-                ProcessCommand::new(&program)
-                    .args(&args)
-                    .current_dir(session_cwd),
-            );
+            let mut cmd = ProcessCommand::new(&program);
+            cmd.args(&args).current_dir(session_cwd);
+            crate::tui::program_resume::preserve_token_for_jcode_exec(&mut cmd);
+            let err = crate::platform::replace_process(&mut cmd);
             Err(anyhow::anyhow!("Failed to exec {:?}: {}", program, err))
         }
         Some(
@@ -787,11 +816,10 @@ pub fn list_sessions() -> Result<()> {
                     return Ok(());
                 }
                 let (program, args) = build_resume_target_command(&exe, &resolved_target);
-                let err = crate::platform::replace_process(
-                    ProcessCommand::new(&program)
-                        .args(&args)
-                        .current_dir(session_cwd),
-                );
+                let mut cmd = ProcessCommand::new(&program);
+                cmd.args(&args).current_dir(session_cwd);
+                crate::tui::program_resume::preserve_token_for_jcode_exec(&mut cmd);
+                let err = crate::platform::replace_process(&mut cmd);
 
                 Err(anyhow::anyhow!("Failed to exec {:?}: {}", program, err))
             } else {

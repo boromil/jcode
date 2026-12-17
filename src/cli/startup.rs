@@ -429,11 +429,10 @@ fn spawn_background_update_check(args: &Args) {
                     let exec_path = build::client_update_candidate(false)
                         .map(|(p, _)| p)
                         .unwrap_or(path);
-                    let err = crate::platform::replace_process(
-                        ProcessCommand::new(&exec_path)
-                            .args(&args)
-                            .arg("--no-update"),
-                    );
+                    let mut cmd = ProcessCommand::new(&exec_path);
+                    cmd.args(&args).arg("--no-update");
+                    crate::tui::program_resume::preserve_token_for_jcode_exec(&mut cmd);
+                    let err = crate::platform::replace_process(&mut cmd);
                     eprintln!("Failed to exec new binary: {}", err);
                 }
                 update::UpdateCheckResult::Error(e) => {

@@ -86,6 +86,7 @@ fn configure_system_allocator() {}
 
 #[cfg(windows)]
 fn main() -> Result<()> {
+    jcode::tui::program_resume::install_startup_token();
     // Windows executables default to a much smaller main-thread stack than the
     // Unix environments where most development happens. The CLI/provider setup
     // path can exceed that reserve before Tokio takes over, producing an
@@ -106,6 +107,7 @@ fn main() -> Result<()> {
 
 #[cfg(not(windows))]
 fn main() -> Result<()> {
+    jcode::tui::program_resume::install_startup_token();
     run_main()
 }
 

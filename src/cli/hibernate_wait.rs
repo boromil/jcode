@@ -28,6 +28,7 @@ pub fn waiter_command(session_id: &str) -> std::io::Result<std::process::Command
         .env(WAIT_ENV, "1")
         .env("JCODE_RESUMING", "1")
         .current_dir(std::env::current_dir()?);
+    crate::tui::program_resume::preserve_token_for_jcode_exec(&mut cmd);
     Ok(cmd)
 }
 
@@ -41,6 +42,7 @@ pub fn run() -> anyhow::Result<()> {
     cmd.args(args)
         .env_remove(WAIT_ENV)
         .env("JCODE_RELOAD_FAST_START", "1");
+    crate::tui::program_resume::preserve_token_for_jcode_exec(&mut cmd);
     let err = crate::platform::replace_process(&mut cmd);
     Err(anyhow::anyhow!("failed to resume after hibernation: {err}"))
 }

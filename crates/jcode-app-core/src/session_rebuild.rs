@@ -101,6 +101,7 @@ fn rebuilt_session_command(
         .arg(session_id)
         .arg(crate::serverless_client::reexec_runtime_arg())
         .current_dir(cwd);
+    jcode_env::preserve_program_resume_token(&mut cmd);
     cmd
 }
 

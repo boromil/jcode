@@ -10,6 +10,7 @@ use crate::{build, tui::RunResult, update};
 fn reexec_command(exe: &std::path::Path) -> ProcessCommand {
     let mut cmd = jcode_env::command(exe);
     cmd.arg(crate::serverless_client::reexec_runtime_arg());
+    crate::tui::program_resume::preserve_token_for_jcode_exec(&mut cmd);
     cmd
 }
 

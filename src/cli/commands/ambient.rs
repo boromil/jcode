@@ -42,6 +42,8 @@ async fn run_ambient_visible() -> Result<()> {
     crate::tool::ambient::init_safety_system(safety);
 
     let (terminal, tui_runtime) = init_tui_runtime()?;
+    tui::program_status::init();
+    tui::program_resume::activate();
 
     let mut app = tui::App::new(provider, registry);
     app.set_ambient_mode(context.system_prompt, context.initial_message);

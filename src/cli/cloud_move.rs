@@ -2283,6 +2283,7 @@ pub(crate) fn run_cli(command: super::args::CloudCommand) -> Result<()> {
                 let exe = std::env::current_exe()?;
                 let mut command = jcode_env::command(exe);
                 command.arg("--resume").arg(&report.session_id);
+                crate::tui::program_resume::preserve_token_for_jcode_exec(&mut command);
                 let error = crate::platform::replace_process(&mut command);
                 bail!("failed to resume locally: {error}");
             }
@@ -2391,6 +2392,7 @@ fn exec_attach(
     // The bridge still validates the original local lease and expiry. Attaching
     // does not create a new grant or extend the time granted by the migration.
     command.env("JCODE_CLOUD_ENV_SESSION", session_id);
+    crate::tui::program_resume::preserve_token_for_jcode_exec(&mut command);
     let error = crate::platform::replace_process(&mut command);
     bail!("failed to attach to `{host}`: {error}")
 }
@@ -2593,6 +2595,7 @@ pub(crate) fn take_stashed_handoff() -> Option<crate::tui::CloudHandoff> {
 /// Replace this client with one attached where the session now lives.
 pub(crate) fn exec_handoff(handoff: crate::tui::CloudHandoff) -> Result<()> {
     let mut command = handoff_command(handoff)?;
+    crate::tui::program_resume::preserve_token_for_jcode_exec(&mut command);
     let error = crate::platform::replace_process(&mut command);
     bail!("failed to reattach after cloud move: {error}")
 }
