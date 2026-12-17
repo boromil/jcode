@@ -36,6 +36,27 @@ const DISABLED_RECHECK_INTERVAL: Duration = Duration::from_secs(60);
 const PREFIX_TIMEOUT: Duration = Duration::from_millis(250);
 const REPORT_TIMEOUT: Duration = Duration::from_secs(2);
 const MAX_REPORT_LEN: usize = 40;
+const MAX_PROGRAM_STATUS_REPORT_LEN: usize = 256;
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum ReportKind {
+    Background,
+    ProgramStatus,
+}
+
+fn report_kind(body: &str) -> Option<ReportKind> {
+    if body.starts_with("11;rgb:") || body.starts_with("11;rgba:") {
+        Some(ReportKind::Background)
+    } else if super::program_status::is_reply_body(body) {
+        Some(ReportKind::ProgramStatus)
+    } else {
+        None
+    }
+}
+
+fn report_prefix_matches(body: &str) -> bool {
+    "11;rgb:".starts_with(body) || "11;rgba:".starts_with(body) || "7501;?".starts_with(body)
+}
 
 static THEME_REDRAW_PENDING: AtomicBool = AtomicBool::new(false);
 
@@ -54,13 +75,45 @@ struct ColorReports {
     started: Option<Instant>,
     ready: VecDeque<Event>,
     mode: Option<ThemeMode>,
+    program_status_reply: bool,
     expecting_until: Option<Instant>,
+    program_status_expect_until: Option<Instant>,
     split_escape: bool,
 }
 
 impl ColorReports {
     fn recognized(&self) -> bool {
-        self.body.starts_with("11;rgb:") || self.body.starts_with("11;rgba:")
+        report_kind(&self.body).is_some()
+    }
+
+    fn take_program_status_reply(&mut self) -> bool {
+        std::mem::take(&mut self.program_status_reply)
+    }
+
+    fn finish_report(&mut self) {
+        match report_kind(&self.body) {
+            Some(ReportKind::Background) => {
+                self.mode = parse_background_report(&self.body);
+                self.expecting_until = None;
+            }
+            Some(ReportKind::ProgramStatus) => {
+                self.program_status_reply = true;
+                self.program_status_expect_until = None;
+            }
+            None => {}
+        }
+        self.reset(false);
+    }
+
+    fn expect_program_status_reply_at(&mut self, now: Instant) {
+        self.program_status_expect_until = Some(now + REPORT_TIMEOUT);
+    }
+
+    fn reply_expected(&self, now: Instant) -> bool {
+        self.expecting_until.is_some_and(|until| now < until)
+            || self
+                .program_status_expect_until
+                .is_some_and(|until| now < until)
     }
 
     fn reset(&mut self, replay: bool) {
@@ -85,6 +138,12 @@ impl ColorReports {
     }
 
     fn expire(&mut self, now: Instant) {
+        if self
+            .program_status_expect_until
+            .is_some_and(|until| now >= until)
+        {
+            self.program_status_expect_until = None;
+        }
         if self.deadline().is_some_and(|deadline| now >= deadline) {
             // Replay an ordinary Alt+] chord, but never replay half a report.
             self.reset(!self.recognized());
@@ -115,9 +174,7 @@ impl ColorReports {
                 return;
             }
             if self.recognized() && key.code == KeyCode::Char('\\') && plain {
-                self.mode = parse_background_report(&self.body);
-                self.expecting_until = None;
-                self.reset(false);
+                self.finish_report();
                 return;
             }
             if self.recognized() {
@@ -132,9 +189,7 @@ impl ColorReports {
         }
         if key.code == KeyCode::Esc
             && key.modifiers.is_empty()
-            && (self.recognized()
-                || (self.started.is_none()
-                    && self.expecting_until.is_some_and(|until| now < until)))
+            && (self.recognized() || (self.started.is_none() && self.reply_expected(now)))
         {
             self.started.get_or_insert(now);
             self.split_escape = true;
@@ -154,9 +209,7 @@ impl ColorReports {
         let terminator = (key.code == KeyCode::Char('\\') && key.modifiers == KeyModifiers::ALT)
             || (key.code == KeyCode::Char('g') && key.modifiers == KeyModifiers::CONTROL);
         if terminator && self.recognized() {
-            self.mode = parse_background_report(&self.body);
-            self.expecting_until = None;
-            self.reset(false);
+            self.finish_report();
             return;
         }
         if let KeyCode::Char(ch) = key.code
@@ -165,9 +218,15 @@ impl ColorReports {
         {
             self.body.push(ch);
             self.held.push(event);
-            let prefix = "11;rgb:".starts_with(&self.body) || "11;rgba:".starts_with(&self.body);
-            if self.body.len() > MAX_REPORT_LEN || (!prefix && !self.recognized()) {
-                self.reset(!self.recognized());
+            let kind = report_kind(&self.body);
+            let prefix = report_prefix_matches(&self.body);
+            let limit = if kind == Some(ReportKind::ProgramStatus) {
+                MAX_PROGRAM_STATUS_REPORT_LEN
+            } else {
+                MAX_REPORT_LEN
+            };
+            if self.body.len() > limit || (kind.is_none() && !prefix) {
+                self.reset(kind.is_none());
             }
         } else {
             self.reset(!self.recognized());
@@ -233,6 +292,9 @@ impl RuntimeTheme {
             query_if_due(self, now, true);
         }
         self.reports.push(event, now);
+        if self.reports.take_program_status_reply() {
+            super::program_status::mark_supported();
+        }
     }
 
     /// Stop at the first input or complete reply. Neither is removed from
@@ -375,6 +437,15 @@ fn tmux_passthrough_enabled() -> bool {
     })
 }
 
+pub(super) fn expect_program_status_reply() {
+    let now = Instant::now();
+    runtime()
+        .lock()
+        .unwrap_or_else(|error| error.into_inner())
+        .reports
+        .expect_program_status_reply_at(now);
+}
+
 /// Overlap the OSC round trip with app setup, never a separate stdin reader.
 pub(super) fn request_initial_theme() {
     if !super::theme_detect::runtime_queries_enabled() {
@@ -472,7 +543,13 @@ impl EventStream {
         // Use a prompt reply for the first frame without delaying a silent
         // terminal. A partial reply or queued paste stays in the same filter.
         let mut state = runtime().lock().unwrap_or_else(|error| error.into_inner());
-        if state.reports.expecting_until.is_some() {
+        let now = Instant::now();
+        if state.reports.expecting_until.is_some()
+            || state
+                .reports
+                .program_status_expect_until
+                .is_some_and(|until| now < until)
+        {
             if let Err(error) = state.read_available() {
                 crate::logging::debug(&format!("Initial terminal event poll failed: {error}"));
             }
@@ -760,6 +837,250 @@ mod tests {
         assert!(filter.ready.is_empty());
         filter.push(key('x', KeyModifiers::NONE), now + REPORT_TIMEOUT);
         assert_eq!(filter.ready.pop_front(), Some(key('x', KeyModifiers::NONE)));
+    }
+
+    #[test]
+    fn program_status_expectation_survives_background_reply_and_consumes_split_escape() {
+        let now = Instant::now();
+        let escape = Event::Key(KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE));
+        let push_split = |filter: &mut ColorReports, body: &str| {
+            filter.push(escape.clone(), now);
+            filter.push(key(']', KeyModifiers::NONE), now);
+            for ch in body.chars() {
+                filter.push(key(ch, KeyModifiers::NONE), now);
+            }
+            filter.push(escape.clone(), now);
+            filter.push(key('\\', KeyModifiers::NONE), now);
+        };
+
+        let mut filter = ColorReports::default();
+        filter.expecting_until = Some(now + REPORT_TIMEOUT);
+        filter.expect_program_status_reply_at(now);
+        report(&mut filter, "11;rgb:0000/0000/0000", false, now);
+        assert!(filter.expecting_until.is_none());
+        assert!(filter.program_status_expect_until.is_some());
+        push_split(&mut filter, "7501;?");
+        assert!(filter.take_program_status_reply());
+        assert!(filter.ready.is_empty());
+        assert!(filter.program_status_expect_until.is_none());
+
+        let mut filter = ColorReports::default();
+        filter.expecting_until = Some(now + REPORT_TIMEOUT);
+        filter.expect_program_status_reply_at(now);
+        push_split(&mut filter, "7501;?");
+        assert!(filter.take_program_status_reply());
+        assert!(filter.expecting_until.is_some());
+        push_split(&mut filter, "11;rgb:0000/0000/0000");
+        assert_eq!(filter.mode.take(), Some(ThemeMode::Dark));
+        assert!(filter.ready.is_empty());
+    }
+
+    #[test]
+    fn program_status_reply_is_consumed_without_becoming_input() {
+        let mut filter = ColorReports::default();
+        let now = Instant::now();
+        report(
+            &mut filter,
+            "7501;?:states=idle,working,done,blocked,error:kinds=permission,question,auth",
+            false,
+            now,
+        );
+        assert!(filter.take_program_status_reply());
+        assert!(filter.ready.is_empty());
+        assert_eq!(filter.mode, None);
+        assert!(!filter.take_program_status_reply());
+
+        report(&mut filter, "7501;?", true, now);
+        assert!(filter.take_program_status_reply());
+        assert!(filter.ready.is_empty());
+    }
+
+    struct FuzzRng(u64);
+
+    impl FuzzRng {
+        fn new(seed: u64) -> Self {
+            Self(seed | 1)
+        }
+
+        fn next_u64(&mut self) -> u64 {
+            let mut x = self.0;
+            x ^= x << 13;
+            x ^= x >> 7;
+            x ^= x << 17;
+            self.0 = x;
+            x
+        }
+
+        fn below(&mut self, n: usize) -> usize {
+            (self.next_u64() % n as u64) as usize
+        }
+    }
+
+    fn fuzz_iters() -> u64 {
+        std::env::var("JCODE_REX_FUZZ_ITERS")
+            .ok()
+            .and_then(|v| v.parse().ok())
+            .unwrap_or(600)
+    }
+
+    fn fuzz_seed() -> u64 {
+        std::env::var("JCODE_REX_FUZZ_SEED")
+            .ok()
+            .and_then(|v| v.parse().ok())
+            .unwrap_or(0x7E4D_1A15_0000_0001)
+    }
+
+    #[test]
+    fn fuzz_program_status_reply_consumed_with_surrounding_keys() {
+        let body_chars: Vec<char> =
+            "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789;:,=_-?."
+                .chars()
+                .collect();
+        for i in 0..fuzz_iters() {
+            let mut rng = FuzzRng::new(fuzz_seed().wrapping_add(i.wrapping_mul(0x100000001B3)));
+            let extra_len = rng.below(250);
+            let mut body = String::from("7501;?");
+            for _ in 0..extra_len {
+                body.push(body_chars[rng.below(body_chars.len())]);
+            }
+            let before = key('a', KeyModifiers::NONE);
+            let after = key('b', KeyModifiers::NONE);
+            let now = Instant::now();
+            let mut filter = ColorReports::default();
+            filter.push(before.clone(), now);
+            let terminator = rng.below(3);
+            let armed = rng.below(3);
+            if armed != 1 {
+                filter.expecting_until = Some(now + REPORT_TIMEOUT);
+            }
+            if armed != 0 {
+                filter.expect_program_status_reply_at(now);
+            }
+            if terminator == 2 {
+                let escape = Event::Key(KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE));
+                filter.push(escape.clone(), now);
+                filter.push(key(']', KeyModifiers::NONE), now);
+                for ch in body.chars() {
+                    filter.push(key(ch, KeyModifiers::NONE), now);
+                }
+                filter.push(escape, now);
+                filter.push(key('\\', KeyModifiers::NONE), now);
+            } else {
+                filter.push(key(']', KeyModifiers::ALT), now);
+                for ch in body.chars() {
+                    filter.push(key(ch, KeyModifiers::NONE), now);
+                }
+                filter.push(
+                    if terminator == 0 {
+                        key('\\', KeyModifiers::ALT)
+                    } else {
+                        key('g', KeyModifiers::CONTROL)
+                    },
+                    now,
+                );
+            }
+            filter.push(after.clone(), now);
+            assert!(filter.take_program_status_reply(), "body={body:?}");
+            assert!(filter.ready.into_iter().collect::<Vec<_>>() == vec![before, after]);
+            assert!(filter.body.is_empty());
+            assert!(filter.held.is_empty());
+            if armed != 0 {
+                assert!(filter.program_status_expect_until.is_none());
+            }
+            if armed != 1 {
+                assert!(filter.expecting_until.is_some());
+            }
+        }
+    }
+
+    #[test]
+    fn fuzz_malformed_report_fragments_expire_without_panics_or_input_leaks() {
+        let prefixes = ["11;rgb:", "11;rgba:", "7501;?", "7501;state=", "11;r"];
+        let alphabet: Vec<char> = "abcxyz0123456789;:,.?+/=_ -\t".chars().collect();
+        for i in 0..fuzz_iters() {
+            let mut rng = FuzzRng::new(fuzz_seed().wrapping_add(i.wrapping_mul(0x100000001B3)));
+            let prefix = prefixes[rng.below(prefixes.len())];
+            let mut body = String::from(prefix);
+            let len = rng.below(120);
+            for _ in 0..len {
+                body.push(alphabet[rng.below(alphabet.len())]);
+            }
+            let mut filter = ColorReports::default();
+            let now = Instant::now();
+            filter.push(key(']', KeyModifiers::ALT), now);
+            for ch in body.chars() {
+                filter.push(key(ch, KeyModifiers::NONE), now);
+            }
+            filter.expire(now + REPORT_TIMEOUT + Duration::from_secs(1));
+            assert!(!filter.take_program_status_reply());
+            assert!(filter.body.is_empty());
+            assert!(filter.held.is_empty());
+        }
+    }
+
+    #[test]
+    fn fuzz_unmatched_alt_chords_and_plain_keys_are_replayed_once_in_order() {
+        for i in 0..fuzz_iters() {
+            let mut rng = FuzzRng::new(fuzz_seed().wrapping_add(i.wrapping_mul(0x100000001B3)));
+            let mut filter = ColorReports::default();
+            let mut input = Vec::new();
+            let mut now = Instant::now();
+            let steps = 1 + rng.below(30);
+            for _ in 0..steps {
+                match rng.below(6) {
+                    0 => {
+                        let ev = key(']', KeyModifiers::ALT);
+                        filter.push(ev.clone(), now);
+                        input.push(ev);
+                    }
+                    1 => match rng.below(2) {
+                        0 => {
+                            let ev = key('q', KeyModifiers::NONE);
+                            filter.push(ev.clone(), now);
+                            input.push(ev);
+                        }
+                        _ => {
+                            let ev = key('z', KeyModifiers::SHIFT);
+                            filter.push(ev.clone(), now);
+                            input.push(ev);
+                        }
+                    },
+                    2 => {
+                        let ev = Event::Key(KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE));
+                        filter.push(ev.clone(), now);
+                        input.push(ev);
+                    }
+                    3 => {
+                        let ev = Event::Paste("11;rgb:ff/ff/ff".into());
+                        filter.push(ev.clone(), now);
+                        input.push(ev);
+                    }
+                    4 => {
+                        let ev = key('x', KeyModifiers::ALT);
+                        filter.push(ev.clone(), now);
+                        input.push(ev);
+                    }
+                    _ => {
+                        let ev = key('1', KeyModifiers::NONE);
+                        filter.push(ev.clone(), now);
+                        input.push(ev);
+                    }
+                }
+                now += Duration::from_millis(1);
+                if rng.below(10) == 0 {
+                    filter.expire(now + REPORT_TIMEOUT);
+                }
+            }
+            filter.expire(now + REPORT_TIMEOUT);
+            assert!(!filter.take_program_status_reply());
+            assert_eq!(
+                filter.ready.into_iter().collect::<Vec<_>>(),
+                input,
+                "iter {i}"
+            );
+            assert!(filter.body.is_empty());
+            assert!(filter.held.is_empty());
+        }
     }
 
     #[test]

@@ -29,6 +29,22 @@ fn pty_child() {
         .enable_all()
         .build()
         .unwrap();
+    if scenario == "status" {
+        crate::tui::program_status::init();
+        runtime.block_on(async {
+            let mut events = EventStream::new();
+            assert_eq!(
+                next_event(&mut events).await,
+                Event::Key(crossterm::event::KeyEvent::new(
+                    KeyCode::Char('x'),
+                    KeyModifiers::NONE
+                ))
+            );
+        });
+        assert!(crate::tui::program_status::is_supported());
+        println!("PTY_STATUS_OK");
+        return;
+    }
     runtime.block_on(async {
         if buffered {
             // Simulate a reply queued during app setup. Synchronize on input
@@ -89,6 +105,11 @@ fn buffered_theme_reply_sets_first_frame_and_preserves_paste() {
     run_theme_pty("buffered");
 }
 
+#[test]
+fn fragmented_program_status_reply_is_consumed_with_dark_theme() {
+    run_theme_pty("status");
+}
+
 fn run_theme_pty(scenario: &str) {
     let mut master = -1;
     let mut slave = -1;
@@ -117,6 +138,7 @@ fn run_theme_pty(scenario: &str) {
     let mut master = unsafe { std::fs::File::from_raw_fd(master) };
     let slave = unsafe { std::fs::File::from_raw_fd(slave) };
     let home = tempfile::tempdir().unwrap();
+    let is_status = scenario == "status";
     let mut command = jcode_env::command(std::env::current_exe().unwrap());
     command
         .args([
@@ -126,7 +148,8 @@ fn run_theme_pty(scenario: &str) {
         ])
         .env("JCODE_TEST_THEME_PTY", scenario)
         .env("JCODE_HOME", home.path())
-        .env("JCODE_THEME", "auto")
+        .env("JCODE_THEME", if is_status { "dark" } else { "auto" })
+        .env_remove("JCODE_PROGRAM_STATUS")
         .env_remove("TMUX")
         .env("TERM", "xterm-256color")
         .stdin(Stdio::from(slave.try_clone().unwrap()))
@@ -171,13 +194,26 @@ fn run_theme_pty(scenario: &str) {
             Err(error) if error.raw_os_error() == Some(libc::EIO) => continue,
             Err(error) => panic!("PTY read failed: {error}"),
         }
-        // Match both the live reader's ST and colorsaurus's BEL so a blocking
-        // startup probe cannot time out unnoticed before we send the shortcut.
-        let count = |query: &[u8]| output.windows(query.len()).filter(|w| *w == query).count();
-        let seen = count(b"\x1b]11;?\x1b\\") + count(b"\x1b]11;?\x07");
+        let seen = if is_status {
+            let query = b"\x1b]7501;?\x1b\\";
+            output.windows(query.len()).filter(|w| *w == query).count()
+        } else {
+            // Match both the live reader's ST and colorsaurus's BEL so a blocking
+            // startup probe cannot time out unnoticed before we send the shortcut.
+            let count = |query: &[u8]| output.windows(query.len()).filter(|w| *w == query).count();
+            count(b"\x1b]11;?\x1b\\") + count(b"\x1b]11;?\x07")
+        };
         if seen > query_count {
             query_count = seen;
-            if scenario == "buffered" {
+            if is_status {
+                if seen == 1 {
+                    for byte in b"\x1b]7501;?\x1b\\x" {
+                        master.write_all(&[*byte]).unwrap();
+                        master.flush().unwrap();
+                        std::thread::sleep(Duration::from_millis(20));
+                    }
+                }
+            } else if scenario == "buffered" {
                 master
                     .write_all(b"\x1b]11;rgb:ffff/ffff/ffff\x07\x16\x1b[200~early\x1b[201~")
                     .unwrap();
@@ -203,7 +239,9 @@ fn run_theme_pty(scenario: &str) {
         "PTY child failed: {}",
         String::from_utf8_lossy(&output)
     );
-    if scenario == "buffered" {
+    if is_status {
+        assert_eq!(query_count, 1);
+    } else if scenario == "buffered" {
         assert_eq!(query_count, 1);
     } else {
         assert!(query_count >= 2, "periodic query was not emitted");
