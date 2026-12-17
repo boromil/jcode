@@ -141,6 +141,33 @@ pub fn tokio_command<S: AsRef<OsStr>>(program: S) -> tokio::process::Command {
     tokio::process::Command::from(command(program))
 }
 
+/// Keeps the token out of child envs while surviving self-exec.
+fn program_resume_token_slot() -> &'static RwLock<Option<String>> {
+    static TOKEN: OnceLock<RwLock<Option<String>>> = OnceLock::new();
+    TOKEN.get_or_init(|| RwLock::new(None))
+}
+
+pub fn set_program_resume_token(token: Option<String>) {
+    let mut slot = program_resume_token_slot()
+        .write()
+        .unwrap_or_else(|error| error.into_inner());
+    *slot = token;
+}
+
+pub fn program_resume_token() -> Option<String> {
+    program_resume_token_slot()
+        .read()
+        .unwrap_or_else(|error| error.into_inner())
+        .clone()
+}
+
+/// Re-add the token to a jcode self-exec; children never see it.
+pub fn preserve_program_resume_token(cmd: &mut std::process::Command) {
+    if let Some(token) = program_resume_token() {
+        cmd.env("OSC7577_TOKEN", token);
+    }
+}
+
 /// Restores a variable's previous overlay-visible value on drop.
 #[must_use]
 pub struct EnvVarGuard {
