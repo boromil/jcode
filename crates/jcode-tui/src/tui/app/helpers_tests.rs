@@ -26,6 +26,12 @@ impl EnvVarGuard {
         crate::env::set_var(key, value);
         Self { key, prev }
     }
+
+    fn remove(key: &'static str) -> Self {
+        let prev = jcode_env::var_os(key);
+        crate::env::remove_var(key);
+        Self { key, prev }
+    }
 }
 
 impl Drop for EnvVarGuard {
@@ -143,6 +149,7 @@ fn swarm_effort_display_labels_default_to_low() {
 #[test]
 fn detected_resume_terminal_recognizes_handterm_term_program() {
     let _env_lock = crate::storage::lock_test_env();
+    let _rex_guard = EnvVarGuard::remove("REX_BLOCK");
     let _guard = EnvVarGuard::set_value("TERM_PROGRAM", "handterm");
     assert_eq!(detected_resume_terminal().as_deref(), Some("handterm"));
 }
@@ -508,6 +515,38 @@ fn fresh_session_command_includes_fresh_spawn_and_socket() {
             "--socket".to_string(),
             "/tmp/test.sock".to_string(),
         ]
+    );
+}
+
+#[test]
+fn local_spawn_context_captures_runtime_and_terminal_identity() {
+    let _lock = crate::storage::lock_test_env();
+    let _home = EnvVarGuard::set_value("JCODE_HOME", "/tmp/jcode-spawn-context-home");
+    let _socket = EnvVarGuard::set_value("JCODE_SOCKET", "/tmp/jcode-spawn-context.sock");
+    let _block = EnvVarGuard::set_value("REX_BLOCK", "block:spawn-context");
+    let _other = EnvVarGuard::set_value("JCODE_UNLISTED_TEST", "ignored");
+    let command = super::with_local_spawn_context(crate::terminal_launch::TerminalCommand::new(
+        std::path::Path::new("/usr/bin/jcode"),
+        vec!["--resume".to_string()],
+    ));
+    let runtime = |key: &str| {
+        command
+            .runtime_env
+            .iter()
+            .find(|(candidate, _)| candidate == key)
+            .map(|(_, value)| value.as_str())
+    };
+    assert_eq!(runtime("JCODE_HOME"), Some("/tmp/jcode-spawn-context-home"));
+    assert_eq!(
+        runtime("JCODE_SOCKET"),
+        Some("/tmp/jcode-spawn-context.sock")
+    );
+    assert_eq!(runtime("JCODE_UNLISTED_TEST"), None);
+    assert!(
+        command
+            .client_terminal_env
+            .iter()
+            .any(|(key, value)| key == "REX_BLOCK" && value == "block:spawn-context")
     );
 }
 

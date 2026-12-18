@@ -888,14 +888,16 @@ pub(super) fn spawn_ssh_child_in_new_terminal(session_id: &str) -> anyhow::Resul
         .or_else(|| std::env::current_dir().ok())
         .unwrap_or_else(|| PathBuf::from("."));
     let host = crate::tui::ssh_remote_host().unwrap_or_default();
-    let mut command = crate::terminal_launch::TerminalCommand::new(
-        launch_client_executable(),
-        ssh_child_invocation_args(session_id),
-    )
-    .title(format!("jcode SSH {host}"))
-    // Attaching must not replay a cloud handoff from this client's env.
-    .spawn_env("JCODE_CLOUD_CONTINUE_MESSAGE", "")
-    .spawn_env("JCODE_CLOUD_HANDOFF_PREVIEW_SESSION", "");
+    let mut command = with_local_spawn_context(
+        crate::terminal_launch::TerminalCommand::new(
+            launch_client_executable(),
+            ssh_child_invocation_args(session_id),
+        )
+        .title(format!("jcode SSH {host}"))
+        // Attaching must not replay a cloud handoff from this client's env.
+        .spawn_env("JCODE_CLOUD_CONTINUE_MESSAGE", "")
+        .spawn_env("JCODE_CLOUD_HANDOFF_PREVIEW_SESSION", ""),
+    );
     if jcode_env::var("JCODE_SSH_LOCAL_IS_SOURCE").as_deref() != Ok("1") {
         // Our cached client cwd is inherited by the child. It was never
         // authorized as a migration source, so it must not become one there.
@@ -977,6 +979,17 @@ pub(super) fn resume_target_manual_command(target: &ResumeTarget, socket: Option
     command_display(&exe, &args)
 }
 
+fn with_local_spawn_context(
+    mut command: crate::terminal_launch::TerminalCommand,
+) -> crate::terminal_launch::TerminalCommand {
+    command = command.client_terminal_env(crate::terminal_launch::snapshot_client_terminal_env());
+    let runtime_env = crate::terminal_launch::snapshot_runtime_env();
+    if !runtime_env.is_empty() {
+        command = command.runtime_env(runtime_env);
+    }
+    command
+}
+
 fn spawn_command_in_new_terminal(
     program: &Path,
     args: &[String],
@@ -989,8 +1002,10 @@ fn spawn_command_in_new_terminal(
         // tests is the libtest harness and would pop up a broken window.
         return Ok(false);
     }
-    let mut command = crate::terminal_launch::TerminalCommand::new(program, args.to_vec())
-        .title(title.to_string());
+    let mut command = with_local_spawn_context(
+        crate::terminal_launch::TerminalCommand::new(program, args.to_vec())
+            .title(title.to_string()),
+    );
     if args.iter().any(|arg| arg == "--ssh") {
         // Resuming is an attachment, never a request to start another turn.
         command = command
@@ -1019,10 +1034,12 @@ fn build_fresh_session_command(socket: Option<&str>) -> crate::terminal_launch::
         args.push("--socket".to_string());
         args.push(socket.to_string());
     }
-    crate::terminal_launch::TerminalCommand::new(&exe, args)
-        .title("jcode · new session".to_string())
-        .kind("new-terminal")
-        .fresh_spawn()
+    with_local_spawn_context(
+        crate::terminal_launch::TerminalCommand::new(&exe, args)
+            .title("jcode · new session".to_string())
+            .kind("new-terminal")
+            .fresh_spawn(),
+    )
 }
 
 /// Spawn a brand-new jcode session in a new terminal window, staying on the

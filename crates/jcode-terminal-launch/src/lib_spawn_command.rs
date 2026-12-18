@@ -17,6 +17,28 @@ pub(super) fn build_spawn_command(
 
     match term {
         #[cfg(unix)]
+        "rex" => {
+            let rex = terminal_env_value(&command.client_terminal_env, "REX_BIN_DIR")
+                .map(|dir| Path::new(&dir).join("rex"))
+                .unwrap_or_else(|| PathBuf::from("rex"));
+            cmd = jcode_env::command(rex);
+            cmd.current_dir(cwd)
+                .stdin(Stdio::null())
+                .stdout(Stdio::null())
+                .stderr(Stdio::null());
+            if command.fresh_spawn {
+                cmd.env("JCODE_FRESH_SPAWN", "1");
+            }
+            cmd.arg("split");
+            if let Some(block) = terminal_env_value(&command.client_terminal_env, "REX_BLOCK") {
+                cmd.arg("-b").arg(block);
+            }
+            cmd.args(["--split=right", "--focus", "--cwd"])
+                .arg(cwd)
+                .arg("--")
+                .args(command_parts(command));
+        }
+        #[cfg(unix)]
         "herdr" => {
             // `pane split` deliberately creates a shell and returns its pane id;
             // `pane run` is the atomic, bracketed-paste-aware way to start a
@@ -175,10 +197,7 @@ pub(super) fn build_spawn_command(
     // inside (shells, multiplexers) can also see why the window was opened.
     // Note: terminals launched indirectly (macOS `open`/`osascript` paths) do
     // not inherit this env, matching the existing JCODE_FRESH_SPAWN caveat.
-    for (key, value) in spawn_metadata_env(command, cwd) {
-        cmd.env(key, value);
-    }
-    apply_runtime_env(&mut cmd, &command.runtime_env);
+    apply_spawn_env(&mut cmd, command, cwd);
 
     Some(cmd)
 }

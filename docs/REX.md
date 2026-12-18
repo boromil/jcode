@@ -84,6 +84,8 @@ Rex sets `TERM_PROGRAM=rex`.
 Jcode treats it as truecolor and Kitty-graphics capable, like Pi does.
 The client terminal environment snapshot also carries `REX_BLOCK`,
 `REX_SERVER`, `REX_BIN_DIR`, and `REX_CLIENT`.
+Spawned sessions such as `/btw`, `/fork`, and `/split` open as a split
+beside the requesting block through `rex split -b "$REX_BLOCK"`.
 
 ## Limits
 

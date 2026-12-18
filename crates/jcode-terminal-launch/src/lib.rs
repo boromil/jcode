@@ -175,6 +175,19 @@ pub fn snapshot_client_terminal_env() -> Vec<(String, String)> {
         .collect()
 }
 
+/// Snapshot allowlisted runtime identity vars, skipping unset or blank values.
+pub fn snapshot_runtime_env() -> Vec<(String, String)> {
+    RUNTIME_ENV_VARS
+        .iter()
+        .filter_map(|&key| {
+            jcode_env::var(key)
+                .ok()
+                .filter(|value| !value.is_empty())
+                .map(|value| (key.to_string(), value))
+        })
+        .collect()
+}
+
 /// Replace inherited terminal identity with an authoritative client snapshot.
 ///
 /// Removing every known key first is important for a shared server: an empty
@@ -253,6 +266,10 @@ fn detected_resume_terminal_with_client_env(
     // emulator. Prefer it even when the pane also advertises kitty/wezterm.
     if is_set("HERDR_ENV") && is_set("HERDR_PANE_ID") {
         return Some("herdr".to_string());
+    }
+    // Keep spawned sessions in the requesting Rex block, not an outer terminal.
+    if is_set("REX_BLOCK") {
+        return Some("rex".to_string());
     }
     if is_set("HANDTERM_SESSION") || is_set("HANDTERM_PID") {
         return Some("handterm".to_string());
@@ -406,7 +423,9 @@ fn resume_terminal_candidates_with_client_env(
     // JCODE_TERMINAL and configured spawn hooks still take precedence.
     let in_herdr = terminal_env_value(client_terminal_env, "HERDR_ENV").is_some()
         && terminal_env_value(client_terminal_env, "HERDR_PANE_ID").is_some();
+    let in_rex = terminal_env_value(client_terminal_env, "REX_BLOCK").is_some();
     let in_inner_multiplexer = in_herdr
+        || in_rex
         || terminal_env_value(client_terminal_env, "ZELLIJ").is_some()
         || terminal_env_value(client_terminal_env, "STY").is_some();
     if !in_inner_multiplexer
@@ -592,6 +611,17 @@ fn spawn_metadata_env(command: &TerminalCommand, cwd: &Path) -> Vec<(String, Str
     env
 }
 
+fn apply_spawn_env(cmd: &mut Command, command: &TerminalCommand, cwd: &Path) {
+    if !command.client_terminal_env.is_empty() {
+        // The attached snapshot is authoritative; clear stale inherited vars.
+        apply_client_terminal_env(cmd, &command.client_terminal_env);
+    }
+    for (key, value) in spawn_metadata_env(command, cwd) {
+        cmd.env(key, value);
+    }
+    apply_runtime_env(cmd, &command.runtime_env);
+}
+
 /// Apply the allowlisted runtime context to a child process, scrubbing stale
 /// inherited values for the keys the context does not set explicitly.
 pub fn apply_runtime_env(cmd: &mut Command, runtime_env: &[(String, String)]) {
@@ -642,10 +672,7 @@ pub fn build_hook_spawn_command(
     if command.fresh_spawn {
         cmd.env("JCODE_FRESH_SPAWN", "1");
     }
-    for (key, value) in spawn_metadata_env(command, cwd) {
-        cmd.env(key, value);
-    }
-    apply_runtime_env(&mut cmd, &command.runtime_env);
+    apply_spawn_env(&mut cmd, command, cwd);
     Ok(cmd)
 }
 
@@ -822,6 +849,50 @@ mod tests {
     }
 
     #[test]
+    fn authoritative_client_env_scrubs_stale_identity_from_builtin_spawn() {
+        let _guard = ENV_LOCK.lock().unwrap();
+        let command = TerminalCommand::new("/usr/local/bin/jcode", vec![])
+            .client_terminal_env(vec![("KITTY_PID".to_string(), "1234".to_string())]);
+        let cmd = build_spawn_command("kitty", &command, Path::new("/tmp"))
+            .expect("kitty spawn command should build");
+        let env = cmd
+            .get_envs()
+            .map(|(key, value)| {
+                (
+                    key.to_string_lossy().into_owned(),
+                    value.map(|value| value.to_string_lossy().into_owned()),
+                )
+            })
+            .collect::<std::collections::HashMap<_, _>>();
+        assert_eq!(env["KITTY_PID"].as_deref(), Some("1234"));
+        assert_eq!(env["JCODE_CLIENT_KITTY_PID"].as_deref(), Some("1234"));
+        assert_eq!(env.get("REX_BLOCK"), Some(&None));
+        assert_eq!(env.get("JCODE_CLIENT_REX_BLOCK"), Some(&None));
+    }
+
+    #[test]
+    fn authoritative_client_env_scrubs_stale_identity_from_hook_spawn() {
+        let _guard = ENV_LOCK.lock().unwrap();
+        let command = TerminalCommand::new("/usr/local/bin/jcode", vec![])
+            .client_terminal_env(vec![("KITTY_PID".to_string(), "1234".to_string())]);
+        let cmd = build_hook_spawn_command("tmux-hook", &command, Path::new("/tmp"))
+            .expect("hook spawn command should build");
+        let env = cmd
+            .get_envs()
+            .map(|(key, value)| {
+                (
+                    key.to_string_lossy().into_owned(),
+                    value.map(|value| value.to_string_lossy().into_owned()),
+                )
+            })
+            .collect::<std::collections::HashMap<_, _>>();
+        assert_eq!(env["KITTY_PID"].as_deref(), Some("1234"));
+        assert_eq!(env["JCODE_CLIENT_KITTY_PID"].as_deref(), Some("1234"));
+        assert_eq!(env.get("REX_BLOCK"), Some(&None));
+        assert_eq!(env.get("JCODE_CLIENT_REX_BLOCK"), Some(&None));
+    }
+
+    #[test]
     fn spawn_metadata_env_reexports_client_terminal_env_with_native_and_client_keys() {
         // A spawn carrying the requesting client's terminal env (#405) should
         // export each var both natively (overriding the spawned process's
@@ -884,10 +955,41 @@ mod tests {
 
     #[test]
     #[cfg(unix)]
+    fn snapshot_runtime_env_captures_allowlisted_values_only() {
+        let _guard = ENV_LOCK.lock().unwrap();
+        let previous_home = jcode_env::var_os("JCODE_HOME");
+        let previous_socket = jcode_env::var_os("JCODE_SOCKET");
+        jcode_env::set_var("JCODE_HOME", "/tmp/runtime-home");
+        jcode_env::set_var("JCODE_SOCKET", "");
+        jcode_env::set_var("JCODE_NOT_RUNTIME", "ignored");
+
+        let snapshot = snapshot_runtime_env();
+
+        match previous_home {
+            Some(value) => jcode_env::set_var("JCODE_HOME", value),
+            None => jcode_env::remove_var("JCODE_HOME"),
+        }
+        match previous_socket {
+            Some(value) => jcode_env::set_var("JCODE_SOCKET", value),
+            None => jcode_env::remove_var("JCODE_SOCKET"),
+        }
+        jcode_env::remove_var("JCODE_NOT_RUNTIME");
+        assert!(
+            snapshot
+                .iter()
+                .any(|(key, value)| key == "JCODE_HOME" && value == "/tmp/runtime-home")
+        );
+        assert!(!snapshot.iter().any(|(key, _)| key == "JCODE_SOCKET"));
+        assert!(!snapshot.iter().any(|(key, _)| key == "JCODE_NOT_RUNTIME"));
+    }
+
+    #[test]
+    #[cfg(unix)]
     fn detected_resume_terminal_recognizes_ghostty_env() {
         let _guard = ENV_LOCK.lock().unwrap();
         jcode_env::remove_var("HANDTERM_SESSION");
         jcode_env::remove_var("HANDTERM_PID");
+        jcode_env::remove_var("REX_BLOCK");
         jcode_env::remove_var("KITTY_PID");
         jcode_env::remove_var("WEZTERM_EXECUTABLE");
         jcode_env::remove_var("WEZTERM_PANE");
@@ -1006,6 +1108,63 @@ mod tests {
         let candidates = resume_terminal_candidates_with_client_env(&client_env, None);
         assert_eq!(candidates.first().map(String::as_str), Some("herdr"));
         assert!(!candidates.iter().any(|candidate| candidate == "tmux"));
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn rex_context_is_preferred_over_outer_emulator_and_tmux() {
+        let client_env = vec![
+            (
+                "REX_BLOCK".to_string(),
+                "block:01a26796-ac03-7c5c-b23c-0f2fd9a7a81d".to_string(),
+            ),
+            ("REX_SERVER".to_string(), "unix:///tmp/rex.sock".to_string()),
+            ("REX_BIN_DIR".to_string(), "/opt/rex/bin".to_string()),
+            ("TERM_PROGRAM".to_string(), "rex".to_string()),
+            ("KITTY_PID".to_string(), "1234".to_string()),
+            ("TMUX".to_string(), "/tmp/tmux,1,0".to_string()),
+            ("TMUX_PANE".to_string(), "%3".to_string()),
+        ];
+
+        let candidates = resume_terminal_candidates_with_client_env(&client_env, None);
+        assert_eq!(candidates.first().map(String::as_str), Some("rex"));
+        assert!(!candidates.iter().any(|candidate| candidate == "tmux"));
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn missing_rex_binary_falls_back_to_next_terminal() {
+        let _guard = ENV_LOCK.lock().unwrap();
+        let previous_terminal = jcode_env::var_os("JCODE_TERMINAL");
+        jcode_env::remove_var("JCODE_TERMINAL");
+        let command =
+            TerminalCommand::new("/usr/local/bin/jcode", vec![]).client_terminal_env(vec![
+                ("REX_BLOCK".to_string(), "block:test".to_string()),
+                ("KITTY_PID".to_string(), "1234".to_string()),
+            ]);
+        let mut attempts = Vec::new();
+
+        let result =
+            spawn_command_in_new_terminal_with(&command, Path::new("/work/dir"), |candidate| {
+                let program = candidate.get_program().to_string_lossy().into_owned();
+                attempts.push(program.clone());
+                if program == "rex" {
+                    Err(std::io::Error::from(std::io::ErrorKind::NotFound))
+                } else {
+                    Ok(())
+                }
+            });
+
+        match previous_terminal {
+            Some(value) => jcode_env::set_var("JCODE_TERMINAL", value),
+            None => jcode_env::remove_var("JCODE_TERMINAL"),
+        }
+        assert!(matches!(result, Ok(true)));
+        assert_eq!(attempts.first().map(String::as_str), Some("rex"));
+        assert!(
+            attempts.len() > 1,
+            "expected a fallback terminal: {attempts:?}"
+        );
     }
 
     #[test]
@@ -1171,6 +1330,218 @@ mod tests {
                 "ses-ghostty",
             ]
         );
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn rex_spawn_splits_requesting_block_with_resume_command() {
+        let command = TerminalCommand::new(
+            "/usr/local/bin/jcode",
+            vec!["--resume".to_string(), "ses rex".to_string()],
+        )
+        .client_terminal_env(vec![
+            (
+                "REX_BLOCK".to_string(),
+                "block:01a26796-ac03-7c5c-b23c-0f2fd9a7a81d".to_string(),
+            ),
+            ("REX_BIN_DIR".to_string(), "/opt/rex/bin".to_string()),
+        ])
+        .fresh_spawn();
+
+        let cmd = build_spawn_command("rex", &command, Path::new("/work/a b"))
+            .expect("rex spawn command should build");
+        assert_eq!(cmd.get_program().to_string_lossy(), "/opt/rex/bin/rex");
+        let args: Vec<String> = cmd
+            .get_args()
+            .map(|arg| arg.to_string_lossy().into_owned())
+            .collect();
+        assert_eq!(
+            args,
+            [
+                "split",
+                "-b",
+                "block:01a26796-ac03-7c5c-b23c-0f2fd9a7a81d",
+                "--split=right",
+                "--focus",
+                "--cwd",
+                "/work/a b",
+                "--",
+                "/usr/local/bin/jcode",
+                "--resume",
+                "ses rex",
+            ]
+        );
+        assert_eq!(env_value(&cmd, "JCODE_FRESH_SPAWN").as_deref(), Some("1"));
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn rex_spawn_without_block_uses_focused_block() {
+        let command = TerminalCommand::new("/opt/jcode", vec!["--resume".to_string()])
+            .client_terminal_env(vec![("TERM".to_string(), "xterm-256color".to_string())]);
+        let cmd = build_spawn_command("rex", &command, Path::new("/work/tree"))
+            .expect("rex spawn command should build");
+        assert_eq!(cmd.get_program().to_string_lossy(), "rex");
+        let args: Vec<_> = cmd
+            .get_args()
+            .map(|arg| arg.to_string_lossy().into_owned())
+            .collect();
+        assert_eq!(
+            args,
+            [
+                "split",
+                "--split=right",
+                "--focus",
+                "--cwd",
+                "/work/tree",
+                "--",
+                "/opt/jcode",
+                "--resume",
+            ]
+        );
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn rex_spawn_preserves_generated_argument_boundaries() {
+        fn next(seed: &mut u64) -> u64 {
+            *seed = seed
+                .wrapping_mul(6364136223846793005)
+                .wrapping_add(1442695040888963407);
+            *seed
+        }
+
+        fn text(seed: &mut u64) -> String {
+            const PARTS: &[&str] = &["a", " ", "-", "'", "\"", "$HOME", "\n", "--", "🦀"];
+            let count = (next(seed) % 8) as usize + 1;
+            let mut value = String::new();
+            for _ in 0..count {
+                value.push_str(PARTS[(next(seed) as usize) % PARTS.len()]);
+            }
+            value
+        }
+
+        let iters: u64 = jcode_env::var("JCODE_REX_FUZZ_ITERS")
+            .ok()
+            .and_then(|value| value.parse().ok())
+            .unwrap_or(256);
+        let base_seed: u64 = jcode_env::var("JCODE_REX_FUZZ_SEED")
+            .ok()
+            .and_then(|value| value.parse().ok())
+            .unwrap_or(0x5eed_1234_abcd_9876);
+        for i in 0..iters {
+            let mut seed = base_seed.wrapping_add(i.wrapping_mul(0x100000001B3));
+            let block = format!("block:{}", text(&mut seed));
+            let cwd_suffix = text(&mut seed);
+            let cwd = PathBuf::from("/work").join(&cwd_suffix);
+            let program = PathBuf::from("/opt").join(text(&mut seed)).join("jcode");
+            let args: Vec<String> = (0..(next(&mut seed) % 6) as usize)
+                .map(|_| text(&mut seed))
+                .collect();
+            let command = TerminalCommand::new(&program, args.clone()).client_terminal_env(vec![
+                ("REX_BLOCK".to_string(), block.clone()),
+                ("REX_BIN_DIR".to_string(), "/opt/rex/bin".to_string()),
+            ]);
+            let cmd = build_spawn_command("rex", &command, &cwd)
+                .expect("generated rex spawn command should build");
+            let actual: Vec<String> = cmd
+                .get_args()
+                .map(|arg| arg.to_string_lossy().into_owned())
+                .collect();
+            let mut expected = vec![
+                "split".to_string(),
+                "-b".to_string(),
+                block,
+                "--split=right".to_string(),
+                "--focus".to_string(),
+                "--cwd".to_string(),
+                cwd.to_string_lossy().into_owned(),
+                "--".to_string(),
+                program.to_string_lossy().into_owned(),
+            ];
+            expected.extend(args);
+            assert_eq!(actual, expected);
+        }
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn rex_spawn_adapter_executes_split_with_spaced_arguments() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = std::env::temp_dir().join(format!(
+            "jcode-rex-test-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let bin_dir = dir.join("rex bin");
+        let cwd = dir.join("work a b");
+        std::fs::create_dir_all(&bin_dir).expect("temporary Rex bin directory");
+        std::fs::create_dir_all(&cwd).expect("temporary Rex working directory");
+        let rex = bin_dir.join("rex");
+        let log = dir.join("calls.log");
+        std::fs::write(
+            &rex,
+            format!(
+                "#!/bin/sh\nfor arg in \"$@\"; do printf '%s\\n' \"$arg\"; done > '{}'\n",
+                log.display()
+            ),
+        )
+        .expect("write fake Rex CLI");
+        let mut permissions = std::fs::metadata(&rex).unwrap().permissions();
+        permissions.set_mode(0o755);
+        std::fs::set_permissions(&rex, permissions).unwrap();
+
+        let command = TerminalCommand::new(
+            "/opt/Jcode App/jcode",
+            vec!["--resume".to_string(), "session with spaces".to_string()],
+        )
+        .client_terminal_env(vec![
+            ("REX_BLOCK".to_string(), "block:test".to_string()),
+            ("REX_BIN_DIR".to_string(), bin_dir.display().to_string()),
+        ])
+        .runtime_env(vec![
+            (
+                "JCODE_HOME".to_string(),
+                "/tmp/home with spaces".to_string(),
+            ),
+            (
+                "JCODE_SOCKET".to_string(),
+                "/tmp/socket path.sock".to_string(),
+            ),
+        ]);
+        let mut process = build_spawn_command("rex", &command, &cwd).expect("build Rex adapter");
+        assert!(process.status().expect("run Rex adapter").success());
+
+        let calls = std::fs::read_to_string(log).expect("read fake Rex calls");
+        let lines: Vec<&str> = calls.lines().collect();
+        assert_eq!(
+            lines,
+            [
+                "split",
+                "-b",
+                "block:test",
+                "--split=right",
+                "--focus",
+                "--cwd",
+                cwd.to_str().unwrap(),
+                "--",
+                "env",
+                "-u",
+                "JCODE_API_SOCKET",
+                "-u",
+                "JCODE_NO_AUTO_UPDATE",
+                "JCODE_HOME=/tmp/home with spaces",
+                "JCODE_SOCKET=/tmp/socket path.sock",
+                "/opt/Jcode App/jcode",
+                "--resume",
+                "session with spaces",
+            ]
+        );
+        let _ = std::fs::remove_dir_all(dir);
     }
 
     #[test]
